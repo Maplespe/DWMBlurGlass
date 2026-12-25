@@ -12,13 +12,15 @@ BOOL APIENTRY DllMain( HMODULE hModule,
     {
         DisableThreadLibraryCalls(hModule);
 
-        std::thread([hModule] 
+        std::thread([hModule]
         {
-        	if (!MDWMBlurGlassExt::Startup())
-			{
-				MDWMBlurGlassExt::CloseNotifyThread();
-				FreeLibrary(hModule);
-			}
+            // Startup must succeed before the extension advertises readiness
+            // by creating its notification window. Exit this thread safely if
+            // initialization fails; FreeLibraryAndExitThread avoids unloading
+            // the DLL while this thread is still executing code inside it.
+            if (!MDWMBlurGlassExt::Startup())
+                FreeLibraryAndExitThread(hModule, 0);
+
             MDWMBlurGlassExt::CreateNotifyThread();
         }).detach();
     }
