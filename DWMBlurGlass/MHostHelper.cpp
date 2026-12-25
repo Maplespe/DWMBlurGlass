@@ -23,6 +23,7 @@
 #include "../DWMBlurGlassExt/Common/DefFunctionList.h"
 #include <TlHelp32.h>
 #include "Helper/wil.h"
+#include <unordered_set>
 
 #pragma data_seg(".DWMBlurGlassShared")
 
@@ -43,36 +44,88 @@ namespace MDWMBlurGlass
 	std::vector<DWORD> g_proclist;
 	UINT_PTR g_timerID = 0;
 
-	extern void OnProcessStart(DWORD id);
+	extern bool OnProcessStart(DWORD id, std::wstring& err);
 
 	void RefreshProcessList()
 	{
-		PROCESSENTRY32W pe;
+		PROCESSENTRY32W pe{};
 		HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-		pe.dwSize = sizeof(PROCESSENTRY32W);
-		if (!Process32FirstW(hSnapshot, &pe))
+		if (hSnapshot == INVALID_HANDLE_VALUE)
 			return;
 
+		pe.dwSize = sizeof(PROCESSENTRY32W);
 		std::vector<DWORD> list;
-
-		while (Process32NextW(hSnapshot, &pe) != FALSE)
+		if (Process32FirstW(hSnapshot, &pe))
 		{
-			std::wstring exe = pe.szExeFile;
-			std::ranges::transform(exe, exe.begin(), ::tolower);
-
-			if(exe == L"dwm.exe")
-				list.push_back(pe.th32ProcessID);
+			do
+			{
+				std::wstring exe = pe.szExeFile;
+				std::ranges::transform(exe, exe.begin(), ::tolower);
+				if (exe == L"dwm.exe")
+					list.push_back(pe.th32ProcessID);
+			} while (Process32NextW(hSnapshot, &pe) != FALSE);
 		}
 		CloseHandle(hSnapshot);
 
+		using namespace std::chrono;
+		static std::unordered_map<DWORD, steady_clock::time_point> retryAfter;
+		static std::unordered_set<DWORD> reportedFailures;
+		std::vector<DWORD> active;
+		const auto now = steady_clock::now();
+
 		for (const auto& id : list)
 		{
-			if (auto iter = std::ranges::find(g_proclist, id); iter != g_proclist.end())
+			// A notification window is created only after the extension finishes startup.
+			if (IsWindow(FindMessageWnd(id)))
+			{
+				active.push_back(id);
+				retryAfter.erase(id);
+				reportedFailures.erase(id);
+				continue;
+			}
+
+			const bool wasTracked = std::ranges::find(g_proclist, id) != g_proclist.end();
+			auto retry = retryAfter.find(id);
+			const bool firstAttempt = !wasTracked && retry == retryAfter.end();
+			if (!firstAttempt && retry != retryAfter.end() && now < retry->second)
 				continue;
 
-			OnProcessStart(id);
+			std::wstring err;
+			const bool loaded = firstAttempt
+				? OnProcessStart(id, err)
+				: LoadDWMExtensionBase(err, id);
+
+			if (loaded && IsWindow(FindMessageWnd(id)))
+			{
+				active.push_back(id);
+				retryAfter.erase(id);
+				reportedFailures.erase(id);
+			}
+			else
+			{
+				// DWM can exist before its internals are ready. Retry instead of
+				// permanently marking this PID as initialized after one failed attempt.
+				retryAfter[id] = now + 5s;
+				if (reportedFailures.insert(id).second)
+				{
+					if (err.empty())
+						err = L"The DWMBlurGlass extension did not finish initializing.";
+					MessageBoxW(nullptr, err.c_str(), L"DWMBlurGlass Error", MB_ICONERROR);
+				}
+			}
 		}
-		g_proclist = list;
+
+		for (auto iter = retryAfter.begin(); iter != retryAfter.end();)
+		{
+			if (std::ranges::find(list, iter->first) == list.end())
+			{
+				reportedFailures.erase(iter->first);
+				iter = retryAfter.erase(iter);
+			}
+			else
+				++iter;
+		}
+		g_proclist = std::move(active);
 	}
 
 	bool IsEnableTransparency()
@@ -188,9 +241,9 @@ namespace MDWMBlurGlass
 		return SUCCEEDED(hr);
 	}
 
-	void OnProcessStart(DWORD id)
+	bool OnProcessStart(DWORD id, std::wstring& err)
 	{
-		//单独记录每个用户dwm进程的启动间隔状态
+		// Track restart frequency per DWM session, not the host process session.
 		using namespace std::chrono;
 		struct sessionData
 		{
@@ -200,46 +253,44 @@ namespace MDWMBlurGlass
 		static std::unordered_map<DWORD, sessionData> sessionList;
 
 		DWORD sessionId = 0;
-		ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+		if (!ProcessIdToSessionId(id, &sessionId))
+		{
+			err = L"Could not determine the DWM process session.";
+			return false;
+		}
 
-		if(auto iter = sessionList.find(sessionId); iter != sessionList.end())
+		if (auto iter = sessionList.find(sessionId); iter != sessionList.end())
 		{
 			bool retry = false;
-			//dwm进程不应启动这么频繁 这有可能是频繁崩溃 停止自动加载
+			// DWM should not restart this frequently; it may be crashing repeatedly.
 			if (!iter->second.init && steady_clock::now().time_since_epoch() - iter->second.times < 10s)
 			{
 				KillTimer(g_hostMsgWnd, g_timerID);
-				auto ret = MessageBoxW(nullptr, L"Checked that the process is suspected to have crashed abnormally and has stopped autoloading.",
+				auto ret = MessageBoxW(nullptr, L"The DWM process appears to have restarted unexpectedly. Retry loading DWMBlurGlass?",
 					L"DWMBlurGlass Error", MB_ICONERROR | MB_RETRYCANCEL);
 
 				iter->second.times = steady_clock::now().time_since_epoch();
-
 				if (ret != IDRETRY)
-					return;
-				else
-					retry = true;
+					return false;
+				retry = true;
 			}
 			iter->second.times = steady_clock::now().time_since_epoch();
-			if(!retry)
+			if (!retry)
 				iter->second.init = false;
 		}
 		else
 			sessionList.insert(std::make_pair(sessionId, sessionData()));
 
-		std::wstring err;
-		if(!LoadDWMExtensionBase(err, id))
-		{
-			MessageBoxW(0, err.c_str(), L"DWMBlurGlass Error", MB_ICONERROR);
-		}
+		return LoadDWMExtensionBase(err, id);
 	}
 
 	LRESULT CALLBACK MsgWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 	{
 		if(message == WM_APP + 20 && MClientNotifyType::Shutdown == (MClientNotifyType)wParam)
 		{
-			for(auto& id : g_proclist)
+			for (auto& id : g_proclist)
 			{
-				HWND msgwnd = FindMessageWnd(GetProcessId(L"dwm.exe"));
+				HWND msgwnd = FindMessageWnd(id);
 				if (IsWindow(msgwnd))
 					SendMessageW(msgwnd, WM_APP + 20, (WPARAM)MHostNotifyType::Shutdown, 0);
 
@@ -336,7 +387,27 @@ namespace MDWMBlurGlass
 			err = GetBaseLanguageString(L"symloadfail");
 			return false;
 		}
-		const bool ret = Inject(GetProcessId(L"dwm.exe"), Utils::GetCurrentDir() + L"\\DWMBlurGlassExt.dll", err);
+		const bool ret = Inject(pid, Utils::GetCurrentDir() + L"\\DWMBlurGlassExt.dll", err);
+		if (!ret)
+			return false;
+
+		// Inject() only confirms that LoadLibrary returned. DllMain starts the
+		// extension initialization asynchronously, so wait for its per-process
+		// notification window before treating this DWM instance as initialized.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			if (IsWindow(FindMessageWnd(pid)))
+				break;
+			Sleep(100);
+		}
+		if (!IsWindow(FindMessageWnd(pid)))
+		{
+			err = L"DWMBlurGlass was injected, but its initialization did not complete within 15 seconds.";
+			std::wstring unloadError;
+			UnInject(pid, Utils::GetCurrentDir() + L"\\DWMBlurGlassExt.dll", unloadError);
+			return false;
+		}
 		if(ret)
 		{
 			auto enumproc = [](HWND hWnd, LPARAM _pid) -> BOOL
@@ -359,10 +430,20 @@ namespace MDWMBlurGlass
 
 	void MHostNotify(MHostNotifyType type, LPARAM lParam)
 	{
-		HWND msgwnd = FindMessageWnd(GetProcessId(L"dwm.exe"));
-		if (!IsWindow(msgwnd)) return;
+		DWORD hostSessionId = 0;
+		if (!ProcessIdToSessionId(GetCurrentProcessId(), &hostSessionId))
+			return;
 
-		SendMessageW(msgwnd, WM_APP + 20, (WPARAM)type, lParam);
+		for (const auto& id : g_proclist)
+		{
+			DWORD dwmSessionId = 0;
+			if (!ProcessIdToSessionId(id, &dwmSessionId) || dwmSessionId != hostSessionId)
+				continue;
+
+			HWND msgwnd = FindMessageWnd(id);
+			if (IsWindow(msgwnd))
+				SendMessageW(msgwnd, WM_APP + 20, (WPARAM)type, lParam);
+		}
 	}
 }
 
